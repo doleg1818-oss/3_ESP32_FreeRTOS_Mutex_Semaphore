@@ -1,0 +1,16 @@
+# ESP-IDF build artifacts
+# Build
+build/
+
+# SDK configuration
+sdkconfig
+sdkconfig.old
+
+# IDE
+.vscode/
+.settings/
+.project
+.cproject
+
+# Logs
+*.log
