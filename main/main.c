@@ -16,6 +16,8 @@
 #include "sdkconfig.h"
 #include "esp_cpu.h"
 
+#include "freertos/semphr.h"
+
 
 #define WORKER_TASK_STACK_SIZE		2048
 #define WORKER_TASK_PRIORITY		5
@@ -37,6 +39,9 @@ static TaskHandle_t worker_b_task_handle = NULL;
  
 static volatile uint32_t shared_counter = 0;
 
+static SemaphoreHandle_t shared_counter_mutex = NULL;
+
+#define USE_SHARED_COUNTER_MUTEX 1
 
 
 static void race_worker_task(void *paremeters)
@@ -53,10 +58,27 @@ static void race_worker_task(void *paremeters)
 	
 	for(uint32_t i = 0; i < INCREMENTS_PER_TASK; i++)
 	{
+#if USE_SHARED_COUNTER_MUTEX
+		BaseType_t mutex_status = xSemaphoreTake(shared_counter_mutex, portMAX_DELAY);
+		if(mutex_status != pdTRUE)
+		{
+			ESP_LOGI(TAG, "%s failed to take mutex", task_name);
+			continue;
+		}
+		
+#endif	
 		uint32_t local_value = shared_counter;
 		// Let sheduler switch to another task (make "rase condition")
 		taskYIELD();
 		shared_counter = local_value+ 1U;
+		
+#if USE_SHARED_COUNTER_MUTEX
+		BaseType_t give_status = xSemaphoreGive(shared_counter_mutex);		
+		if(give_status != pdTRUE)
+		{
+			ESP_LOGI(TAG, "%s failed to give mutex", task_name);
+		}
+#endif	
 	}
 	ESP_LOGI(TAG, "%s task finished", task_name);
 	
@@ -115,14 +137,20 @@ static void race_condition_task(void *paremeters)
 	ESP_LOGI(TAG, "Test finiched");
 	
 	ESP_LOGI(TAG, "expectet_count:=%" PRIu32
-	 "actual_count=%" PRIu32
-	 "lost_count=%" PRIu32,
+	 " actual_count=%" PRIu32
+	 " lost_count=%" PRIu32,
 	 expectet_count, 
 	 actual_count, 
 	 lost_count);
 	
 	worker_a_task_handle = NULL;
 	worker_b_task_handle = NULL;
+	
+#if USE_SHARED_COUNTER_MUTEX
+	vSemaphoreDelete(shared_counter_mutex);
+	shared_counter_mutex = NULL;
+#endif	
+	
 	controller_task_handle = NULL;
 	
 	vTaskDelete(NULL);	
@@ -133,12 +161,27 @@ void app_main(void)
 {
 	ESP_LOGI(TAG, "Aplication started");
 	
+#if USE_SHARED_COUNTER_MUTEX
+	shared_counter_mutex = xSemaphoreCreateMutex();
+	if(shared_counter_mutex == NULL)
+	{
+		ESP_LOGE(TAG, "Failed to create shared_counter_mutex");
+		return;
+	}
+	ESP_LOGI(TAG, "shared_counter_mutex was create successfully");
 
+#endif	
+	
 	BaseType_t status = xTaskCreatePinnedToCore(race_condition_task, "race_condition_task",CONTROLLER_TASK_STACK_SIZE, NULL, CONTROLLER_TASK_PRIORITY, &controller_task_handle, CONTROLLER_TEST_CORE);
 	if(status != pdPASS)
 	{
 		ESP_LOGI(TAG, "Failed to create race_condition_task");
+		
+		vSemaphoreDelete(shared_counter_mutex);
+		shared_counter_mutex = NULL;
+		return;
 	}
+
 
 
 	ESP_LOGI(TAG, "Tasks and queue create susesfuly");	
