@@ -4,6 +4,7 @@
 
 #include "esp_mesh.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/projdefs.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 
@@ -18,173 +19,183 @@
 
 #include "freertos/semphr.h"
 
-
-#define WORKER_TASK_STACK_SIZE		2048
-#define WORKER_TASK_PRIORITY		5
-
-#define CONTROLLER_TASK_STACK_SIZE	3072
-#define CONTROLLER_TASK_PRIORITY	8
-
-#define WORKER_TEST_CORE			1
-#define CONTROLLER_TEST_CORE		0
-
-#define INCREMENTS_PER_TASK			20000U
-#define WORKER_TASK_COUNT			2
-
-static const char *TAG = "RACE_CONNECTION";
-
-static TaskHandle_t controller_task_handle = NULL;
-static TaskHandle_t worker_a_task_handle = NULL;
-static TaskHandle_t worker_b_task_handle = NULL;
- 
-static volatile uint32_t shared_counter = 0;
-
-static SemaphoreHandle_t shared_counter_mutex = NULL;
-
-#define USE_SHARED_COUNTER_MUTEX 1
-
-
-static void race_worker_task(void *paremeters)
-{
-	const char *TAG = "WORKER TASK";
+#define USE_LOGGER_MUTEX				1
 	
+#define LOGER_WORKER_COUNT				2U
+#define LOGGER_BLOCK_COUNT				5U
+
+#define LOGGER_TASK_STACK_SIZE			2048
+#define LOGGER_TASK_PRIORITY			5
+
+#define LOGGER_CONTROLLER_TASK_SIZE		2048
+#define LOGGER_CONTROLLER_PRIORITY		5
+
+#define LOGGER_WORKER_CORE				1
+#define LOGGER_CONTROLLED_CORE			0
+
+
+//static const char *TAG = "SHA";
+
+static SemaphoreHandle_t logger_mutex = NULL;
+
+static TaskHandle_t logger_controller_task_handle = NULL;
+static TaskHandle_t logger_worker_a_task_handle = NULL;
+static TaskHandle_t logger_worker_b_task_handle = NULL;
+
+static bool logger_print_block(const char *task_name, uint32_t block_number)
+{
+#if USE_LOGGER_MUTEX
+	BaseType_t mutex_status = xSemaphoreTake(logger_mutex, pdMS_TO_TICKS(1000));
+	if(mutex_status != pdTRUE)
+	{
+		ESP_LOGW("SHARED_LOGGER", "%s failet to take loger mutex", task_name);
+		return false;
+	}
+#endif	
+
+	// START CRITICAL SECTION !!!
+	printf("\n[%s] BRGIN BLOCK %" PRIu32 "\n", 
+		task_name, block_number);
+	taskYIELD();
+	
+	printf("[%s] Temperature %" PRIu32 " C\n", 
+		task_name, 20U + block_number);
+	taskYIELD();
+	
+	printf("[%s] Vlotage %" PRIu32 " mV\n", 
+		task_name, 3300U - block_number * 10U);
+	taskYIELD();
+	
+	printf("[%s] Counter %" PRIu32 " \n", 
+		task_name, block_number);
+	taskYIELD();
+	
+	printf("[%s] END block %" PRIu32 " C\n", 
+		task_name, block_number);
+	taskYIELD();
+	
+#if USE_LOGGER_MUTEX
+	BaseType_t give_status = xSemaphoreGive(logger_mutex);
+	if(give_status != pdTRUE)
+	{
+		ESP_LOGE("SHARED_LOGGER","%s failed to give logger mutex", task_name);
+		return false;
+	}
+#endif
+	return true;
+}
+
+static void logger_working_task(void *paremeters)
+{
 	const char *task_name = pcTaskGetName(NULL);
 	
-	ESP_LOGI(TAG, "%s created and waiting for start", task_name);
+	ESP_LOGI("LOGGER_WORKER","%s create and waiting to start", task_name);
 	
-	// waiting command from controller race_condition_task
 	ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-	ESP_LOGI(TAG, "%s task started", task_name);
+	ESP_LOGI("LOGGER_WORKER", "%s started", task_name);
 	
-	for(uint32_t i = 0; i < INCREMENTS_PER_TASK; i++)
+	for(uint32_t block = 0; block < LOGGER_BLOCK_COUNT; block++)
 	{
-#if USE_SHARED_COUNTER_MUTEX
-		BaseType_t mutex_status = xSemaphoreTake(shared_counter_mutex, portMAX_DELAY);
-		if(mutex_status != pdTRUE)
+		bool status = logger_print_block(task_name, block);
+		if(!status)
 		{
-			ESP_LOGI(TAG, "%s failed to take mutex", task_name);
-			continue;
+			ESP_LOGW("LOGGER_WORKER", "%s failed to print block %" PRIu32,
+			task_name, block);
 		}
-		
-#endif	
-		uint32_t local_value = shared_counter;
-		// Let sheduler switch to another task (make "rase condition")
-		taskYIELD();
-		shared_counter = local_value+ 1U;
-		
-#if USE_SHARED_COUNTER_MUTEX
-		BaseType_t give_status = xSemaphoreGive(shared_counter_mutex);		
-		if(give_status != pdTRUE)
-		{
-			ESP_LOGI(TAG, "%s failed to give mutex", task_name);
-		}
-#endif	
+		// Make compete task 
+		vTaskDelay(pdMS_TO_TICKS(20));
 	}
-	ESP_LOGI(TAG, "%s task finished", task_name);
+	ESP_LOGI("LOGGER_WORKER", "%s finished",
+		task_name);
 	
-	// Notify to controller_task
-	xTaskNotifyGive(controller_task_handle);
+	xTaskNotifyGive(logger_controller_task_handle);
 	vTaskDelete(NULL);
 }
 
-static void race_condition_task(void *paremeters)
+
+static void logger_controller_task(void *paremeters)
 {
-	const char *TAG = "WORKER TASK";
-	
+	const char *TAG = "LOGGER CONTROLLER";
 	BaseType_t status;
-	shared_counter = 0;
 	
-	ESP_LOGI(TAG, "Create working tasks");
+#if USE_LOGGER_MUTEX
+	logger_mutex = xSemaphoreCreateMutex();
+	if(logger_mutex == NULL)
+	{
+		ESP_LOGE(TAG, "Failed ceeate mitex");
+		logger_controller_task_handle = NULL;
+		vTaskDelete(NULL);
+	}
+	ESP_LOGI(TAG, "Logger Mutex created");
+#endif
 	
-	
-	// two task works on the same COre and have same priority
-	status = xTaskCreatePinnedToCore(race_worker_task, "worker_a_task",WORKER_TASK_STACK_SIZE, NULL, WORKER_TASK_PRIORITY, &worker_a_task_handle, WORKER_TEST_CORE);
+	status = xTaskCreatePinnedToCore(logger_working_task, "log_working_a", LOGGER_TASK_STACK_SIZE, NULL, LOGGER_TASK_PRIORITY, &logger_worker_a_task_handle, LOGGER_WORKER_CORE);
 	if(status != pdPASS)
 	{
-		ESP_LOGI(TAG, "Failed to create worker_a_task");
-		controller_task_handle = NULL;
+		ESP_LOGE(TAG, "Failed ceeate logger_working_task_a");
+#if USE_LOGGER_MUTEX
+		vSemaphoreDelete(logger_mutex);
+		logger_mutex = NULL;
+#endif
+		logger_controller_task_handle = NULL;
 		vTaskDelete(NULL);
 	}
 	
-	status = xTaskCreatePinnedToCore(race_worker_task, "worker_b_task",WORKER_TASK_STACK_SIZE, NULL, WORKER_TASK_PRIORITY, &worker_b_task_handle, WORKER_TEST_CORE);
+	status = xTaskCreatePinnedToCore(logger_working_task, "log_working_b", LOGGER_TASK_STACK_SIZE, NULL, LOGGER_TASK_PRIORITY, &logger_worker_b_task_handle, LOGGER_WORKER_CORE);
 	if(status != pdPASS)
 	{
-		ESP_LOGI(TAG, "Failed to create worker_b_task");
-		
-		vTaskDelete(worker_a_task_handle);
-		worker_a_task_handle = NULL;
-		controller_task_handle = NULL;
-		
+		ESP_LOGE(TAG, "Failed ceeate logger_working_task_b");
+		vTaskDelete(logger_worker_a_task_handle);
+		logger_worker_a_task_handle = NULL;
+#if USE_LOGGER_MUTEX
+		vSemaphoreDelete(logger_mutex);
+		logger_mutex = NULL;
+#endif
+		logger_controller_task_handle = NULL;
 		vTaskDelete(NULL);
 	}
 	
-	// Run command for two tasks worker_a_task and worker_b_task
-	xTaskNotifyGive(worker_a_task_handle);
-	xTaskNotifyGive(worker_b_task_handle);
+	// Both task created and ready to task notification
+	xTaskNotifyGive(logger_worker_a_task_handle);
+	xTaskNotifyGive(logger_worker_b_task_handle);
 	
-	// Waiting until worker_a_task_handle and worker_b_task_handle finish their work
-	uint32_t completed_workers = 0;
-	
-	while(completed_workers < WORKER_TASK_COUNT)
+	// Waiting finish working from logger_working_task_a and logger_working_task_b
+	uint32_t complected_workers = 0;
+	while(complected_workers < LOGER_WORKER_COUNT)
 	{
-		completed_workers += ulTaskNotifyTake(pdTRUE, portMAX_DELAY);		// count to 2 beacouse are two tasks worker_a_task and worker_b_task
+		complected_workers += ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  
 	}
+	ESP_LOGI(TAG, "Logger test finished, mutex=%s", 
+		USE_LOGGER_MUTEX ? "ON" : "OFF");
+		
+	logger_worker_a_task_handle = NULL;
+	logger_worker_b_task_handle = NULL;
 	
-	const uint32_t expectet_count =  INCREMENTS_PER_TASK * WORKER_TASK_COUNT;
-	const uint32_t actual_count = shared_counter;
-	const uint32_t lost_count = expectet_count - actual_count;
-	
-	ESP_LOGI(TAG, "Test finiched");
-	
-	ESP_LOGI(TAG, "expectet_count:=%" PRIu32
-	 " actual_count=%" PRIu32
-	 " lost_count=%" PRIu32,
-	 expectet_count, 
-	 actual_count, 
-	 lost_count);
-	
-	worker_a_task_handle = NULL;
-	worker_b_task_handle = NULL;
-	
-#if USE_SHARED_COUNTER_MUTEX
-	vSemaphoreDelete(shared_counter_mutex);
-	shared_counter_mutex = NULL;
+#if USE_LOGGER_MUTEX
+	vSemaphoreDelete(logger_mutex);
+	logger_mutex = NULL;
 #endif	
-	
-	controller_task_handle = NULL;
-	
-	vTaskDelete(NULL);	
+	logger_controller_task_handle = NULL;
+	vTaskDelete(NULL);
 }
 
 
 void app_main(void)
 {
-	ESP_LOGI(TAG, "Aplication started");
-	
-#if USE_SHARED_COUNTER_MUTEX
-	shared_counter_mutex = xSemaphoreCreateMutex();
-	if(shared_counter_mutex == NULL)
-	{
-		ESP_LOGE(TAG, "Failed to create shared_counter_mutex");
-		return;
-	}
-	ESP_LOGI(TAG, "shared_counter_mutex was create successfully");
+	ESP_LOGI("SHARED_LOGGER", "Aplication started");
 
-#endif	
 	
-	BaseType_t status = xTaskCreatePinnedToCore(race_condition_task, "race_condition_task",CONTROLLER_TASK_STACK_SIZE, NULL, CONTROLLER_TASK_PRIORITY, &controller_task_handle, CONTROLLER_TEST_CORE);
+	BaseType_t status = xTaskCreatePinnedToCore(logger_controller_task, "logger_controller_task",LOGGER_CONTROLLER_TASK_SIZE, NULL, LOGGER_CONTROLLER_PRIORITY, &logger_controller_task_handle, LOGGER_CONTROLLED_CORE);
 	if(status != pdPASS)
 	{
-		ESP_LOGI(TAG, "Failed to create race_condition_task");
+		ESP_LOGI("SHARED_LOGGER", "Failed to create logger_controller_task_handle");
 		
-		vSemaphoreDelete(shared_counter_mutex);
-		shared_counter_mutex = NULL;
-		return;
+	
 	}
 
 
 
-	ESP_LOGI(TAG, "Tasks and queue create susesfuly");	
+	ESP_LOGI("SHARED_LOGGER", "Tasks and queue create susesfuly");	
 }
 
 
