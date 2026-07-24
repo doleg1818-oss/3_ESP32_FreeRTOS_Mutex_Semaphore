@@ -19,189 +19,240 @@
 
 #include "freertos/semphr.h"
 
-#define USE_LOGGER_MUTEX				1
-	
-#define LOGER_WORKER_COUNT				2U
-#define LOGGER_BLOCK_COUNT				5U
+#define HOLDER_TASK_STACK_SIZE			2048
+#define HOLDER_TASK_PRIORITY			5		 
+//#define MUTEX_HOLD_TIME_MS				2000U
+static const uint32_t MUTEX_HOLD_TIME_MS = 2000U;
 
-#define LOGGER_TASK_STACK_SIZE			2048
-#define LOGGER_TASK_PRIORITY			5
+#define WAITER_TASK_STACK_SIZE			2048
+#define WAITER_TASK_PRIORITY			5
+//#define MUTEX_WAIT_TIMEOUT_MS			500U
+static const uint32_t  MUTEX_WAIT_TIMEOUT_MS = 500U;
 
-#define LOGGER_CONTROLLER_TASK_SIZE		2048
-#define LOGGER_CONTROLLER_PRIORITY		5
+//#define MUTEX_RETRY_DELAY_MS 			100U	
+static const uint32_t MUTEX_RETRY_DELAY_MS = 100U;	
 
-#define LOGGER_WORKER_CORE				1
-#define LOGGER_CONTROLLED_CORE			0
+static const uint32_t MUTEX_MAX_APPEMPTS = 5U;
+
+#define CONTROLLER_TASK_STACK_SIZE		3073
+#define CONTROLLER_TASK_PRIORITY		8
+
+#define TEST_CORE						1
+
+#define HOLDER_MUTEX_ACQUIRED_BIT		(1UL << 0)
+#define HOLDER_FINISHED_BIT				(1UL << 1)
+#define WAITER_FINISHED_BIT				(1UL << 2)
+
+#define ALL_FINISHED_BITS (HOLDER_FINISHED_BIT | WAITER_FINISHED_BIT)
+
+static const char *TAG = "MUTEX TIMEOUT";
+
+static SemaphoreHandle_t resource_mutex = NULL;
+
+static TaskHandle_t mutex_timeout_controller_task_handle = NULL;
+static TaskHandle_t holder_task_handle = NULL;
+static TaskHandle_t waiter_task_handle = NULL;
 
 
-//static const char *TAG = "SHA";
-
-static SemaphoreHandle_t logger_mutex = NULL;
-
-static TaskHandle_t logger_controller_task_handle = NULL;
-static TaskHandle_t logger_worker_a_task_handle = NULL;
-static TaskHandle_t logger_worker_b_task_handle = NULL;
-
-static bool logger_print_block(const char *task_name, uint32_t block_number)
+static uint32_t ticks_to_ms(TickType_t ticks)
 {
-#if USE_LOGGER_MUTEX
-	BaseType_t mutex_status = xSemaphoreTake(logger_mutex, pdMS_TO_TICKS(1000));
-	if(mutex_status != pdTRUE)
-	{
-		ESP_LOGW("SHARED_LOGGER", "%s failet to take loger mutex", task_name);
-		return false;
-	}
-#endif	
-
-	// START CRITICAL SECTION !!!
-	printf("\n[%s] BRGIN BLOCK %" PRIu32 "\n", 
-		task_name, block_number);
-	taskYIELD();
-	
-	printf("[%s] Temperature %" PRIu32 " C\n", 
-		task_name, 20U + block_number);
-	taskYIELD();
-	
-	printf("[%s] Vlotage %" PRIu32 " mV\n", 
-		task_name, 3300U - block_number * 10U);
-	taskYIELD();
-	
-	printf("[%s] Counter %" PRIu32 " \n", 
-		task_name, block_number);
-	taskYIELD();
-	
-	printf("[%s] END block %" PRIu32 " C\n", 
-		task_name, block_number);
-	taskYIELD();
-	
-#if USE_LOGGER_MUTEX
-	BaseType_t give_status = xSemaphoreGive(logger_mutex);
-	if(give_status != pdTRUE)
-	{
-		ESP_LOGE("SHARED_LOGGER","%s failed to give logger mutex", task_name);
-		return false;
-	}
-#endif
-	return true;
+	return (uint32_t) (((uint64_t)ticks * 1000LL)/configTICK_RATE_HZ);
 }
 
-static void logger_working_task(void *paremeters)
+static void mutex_holder_task(void *parameters)
 {
-	const char *task_name = pcTaskGetName(NULL);
+	static const char *TAG = "MUTEX_HOLDER";
 	
-	ESP_LOGI("LOGGER_WORKER","%s create and waiting to start", task_name);
+	ESP_LOGI(TAG, "Created and waiting notify for start");
 	
-	ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-	ESP_LOGI("LOGGER_WORKER", "%s started", task_name);
+	ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  	// waiting..
+	ESP_LOGI(TAG, "Started");
 	
-	for(uint32_t block = 0; block < LOGGER_BLOCK_COUNT; block++)
+	BaseType_t status = xSemaphoreTake(resource_mutex, portMAX_DELAY);
+	if(status != pdTRUE)
 	{
-		bool status = logger_print_block(task_name, block);
-		if(!status)
-		{
-			ESP_LOGW("LOGGER_WORKER", "%s failed to print block %" PRIu32,
-			task_name, block);
-		}
-		// Make compete task 
-		vTaskDelay(pdMS_TO_TICKS(20));
+		ESP_LOGE(TAG, "Failed to take mutex");
+		xTaskNotify(mutex_timeout_controller_task_handle, HOLDER_FINISHED_BIT, eSetBits);
+		vTaskDelete(NULL);		
 	}
-	ESP_LOGI("LOGGER_WORKER", "%s finished",
-		task_name);
+	ESP_LOGI(TAG, "Mutex acquired, holding for %" PRIu32 "ms", MUTEX_HOLD_TIME_MS);
 	
-	xTaskNotifyGive(logger_controller_task_handle);
+	// Seay mutex_timeout_controller_task that mutex acquired, after that mutex_timeout_controller_task run waiter
+	xTaskNotify(mutex_timeout_controller_task_handle, HOLDER_MUTEX_ACQUIRED_BIT, eSetBits);
+	
+	// In tral case, take mutex long time not neaded
+	vTaskDelay(pdMS_TO_TICKS(MUTEX_HOLD_TIME_MS));  // Hold the MUTEC 2000 mSec
+	ESP_LOGI(TAG, "Giving mutex");
+	status = xSemaphoreGive(resource_mutex);
+	if(status != pdTRUE )
+	{
+		ESP_LOGE(TAG, "Failed to Give mutex");
+	}
+	else {
+		ESP_LOGI(TAG, "Mutex released");
+	}
+	
+	xTaskNotify(mutex_timeout_controller_task_handle, HOLDER_FINISHED_BIT, eSetBits);
 	vTaskDelete(NULL);
 }
 
-
-static void logger_controller_task(void *paremeters)
+static void mutex_waiter_task(void *parameters)
 {
-	const char *TAG = "LOGGER CONTROLLER";
-	BaseType_t status;
+	static const char *TAG = "WAITER TASK";
 	
-#if USE_LOGGER_MUTEX
-	logger_mutex = xSemaphoreCreateMutex();
-	if(logger_mutex == NULL)
+	ESP_LOGI(TAG, "Created mutex_waiter_task");
+	
+	ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+	
+	ESP_LOGI(TAG, "Started");
+	
+	bool mutex_acquired = false;
+	for(uint32_t attempt = 1; attempt <= MUTEX_MAX_APPEMPTS; attempt++)
 	{
-		ESP_LOGE(TAG, "Failed ceeate mitex");
-		logger_controller_task_handle = NULL;
-		vTaskDelete(NULL);
-	}
-	ESP_LOGI(TAG, "Logger Mutex created");
-#endif
-	
-	status = xTaskCreatePinnedToCore(logger_working_task, "log_working_a", LOGGER_TASK_STACK_SIZE, NULL, LOGGER_TASK_PRIORITY, &logger_worker_a_task_handle, LOGGER_WORKER_CORE);
-	if(status != pdPASS)
-	{
-		ESP_LOGE(TAG, "Failed ceeate logger_working_task_a");
-#if USE_LOGGER_MUTEX
-		vSemaphoreDelete(logger_mutex);
-		logger_mutex = NULL;
-#endif
-		logger_controller_task_handle = NULL;
-		vTaskDelete(NULL);
-	}
-	
-	status = xTaskCreatePinnedToCore(logger_working_task, "log_working_b", LOGGER_TASK_STACK_SIZE, NULL, LOGGER_TASK_PRIORITY, &logger_worker_b_task_handle, LOGGER_WORKER_CORE);
-	if(status != pdPASS)
-	{
-		ESP_LOGE(TAG, "Failed ceeate logger_working_task_b");
-		vTaskDelete(logger_worker_a_task_handle);
-		logger_worker_a_task_handle = NULL;
-#if USE_LOGGER_MUTEX
-		vSemaphoreDelete(logger_mutex);
-		logger_mutex = NULL;
-#endif
-		logger_controller_task_handle = NULL;
-		vTaskDelete(NULL);
-	}
-	
-	// Both task created and ready to task notification
-	xTaskNotifyGive(logger_worker_a_task_handle);
-	xTaskNotifyGive(logger_worker_b_task_handle);
-	
-	// Waiting finish working from logger_working_task_a and logger_working_task_b
-	uint32_t complected_workers = 0;
-	while(complected_workers < LOGER_WORKER_COUNT)
-	{
-		complected_workers += ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  
-	}
-	ESP_LOGI(TAG, "Logger test finished, mutex=%s", 
-		USE_LOGGER_MUTEX ? "ON" : "OFF");
+		ESP_LOGI(TAG, "Attempt %" PRIu32
+			": waiting maximum %" PRIu32 "ms",
+			attempt, MUTEX_WAIT_TIMEOUT_MS);
+			
+		TickType_t start_ticks = xTaskGetTickCount();
 		
-	logger_worker_a_task_handle = NULL;
-	logger_worker_b_task_handle = NULL;
+		BaseType_t status = xSemaphoreTake(resource_mutex, pdMS_TO_TICKS(MUTEX_WAIT_TIMEOUT_MS));
+		
+		TickType_t elapsed_ticks = xTaskGetTickCount() - start_ticks;
+		uint32_t elspsed_ms = ticks_to_ms(elapsed_ticks);
+		
+		if(status == pdTRUE)
+		{
+			mutex_acquired = true;
+			
+			ESP_LOGI(TAG, "Mutex acquired on attempt %" PRIu32
+			" after %" PRIu32 " ms",
+			attempt,
+			elspsed_ms);
+			
+			// Critical section
+			ESP_LOGI(TAG, "Working with protected resource");
+			vTaskDelay(pdMS_TO_TICKS(100));
+			
+			BaseType_t give_status = xSemaphoreGive(resource_mutex);
+			if(give_status == pdTRUE)
+			{
+				ESP_LOGI(TAG, "Mutex released");				
+			}
+			else 
+			{
+				ESP_LOGE(TAG, "Failed to release mutex");
+			}
+			break;
+		}
+		ESP_LOGW(TAG, "Timeout on attempt %" PRIu32 
+			" after %" PRIu32 " ms",
+			attempt, elspsed_ms);
+			vTaskDelay(pdMS_TO_TICKS(MUTEX_RETRY_DELAY_MS));
+	}
 	
-#if USE_LOGGER_MUTEX
-	vSemaphoreDelete(logger_mutex);
-	logger_mutex = NULL;
-#endif	
-	logger_controller_task_handle = NULL;
+	if(!mutex_acquired)
+	{
+		ESP_LOGE(TAG, "Mutex was not acquired aftwe %" PRIu32
+			" attempts",
+			MUTEX_MAX_APPEMPTS);
+	}
+	xTaskNotify(mutex_timeout_controller_task_handle, WAITER_FINISHED_BIT, eSetBits);
+	vTaskDelete(NULL);
+	
+}
+
+static void mutex_timeout_controller_task(void *parameters)
+{
+	static const char *TAG = "MUTEX CONTROLLER";
+	
+	resource_mutex = xSemaphoreCreateMutex();
+	if(resource_mutex == NULL)
+	{
+		ESP_LOGI(TAG, "Failed to create resource_mutex");
+		mutex_timeout_controller_task_handle = NULL;
+		vTaskDelete(NULL);
+	}
+	ESP_LOGI(TAG, "Mutex created");
+	
+	
+	BaseType_t status = xTaskCreatePinnedToCore(mutex_holder_task, "mutex_holder_task", HOLDER_TASK_STACK_SIZE, NULL, HOLDER_TASK_PRIORITY, &holder_task_handle, TEST_CORE);
+	if(status != pdPASS)
+	{
+		ESP_LOGE(TAG, "Failed create controller_task_handle");
+		
+		vSemaphoreDelete(resource_mutex);
+		resource_mutex = NULL;
+		
+		mutex_timeout_controller_task_handle = NULL;
+		vTaskDelete(NULL);
+	}
+		
+	status = xTaskCreatePinnedToCore(mutex_waiter_task, "mutex_waiter_task", WAITER_TASK_STACK_SIZE, NULL, WAITER_TASK_PRIORITY, &waiter_task_handle, TEST_CORE);
+	if(status != pdPASS)
+	{
+		ESP_LOGE(TAG, "Failed create mutex_waiter_task");
+		
+		vTaskDelete(holder_task_handle);
+		holder_task_handle = NULL;
+		
+		vSemaphoreDelete(resource_mutex);
+		resource_mutex = NULL;
+		
+		mutex_timeout_controller_task_handle = NULL;
+		vTaskDelete(NULL);
+	}
+	
+	// First run mutex_holder_task
+	ESP_LOGI(TAG, "Starting mutex_holder_task");
+	xTaskNotifyGive(holder_task_handle);
+	
+	// Waiting confirmaition that mutex_holder_task takes resource_mutex
+	uint32_t notification_bits = 0;
+	xTaskNotifyWait(0, HOLDER_MUTEX_ACQUIRED_BIT, &notification_bits, portMAX_DELAY);
+	if((notification_bits & HOLDER_MUTEX_ACQUIRED_BIT) == 0)
+	{
+		ESP_LOGE(TAG, "Holder did not report mutex acquisition");
+	}
+	
+	// New run mutex_waiter_task when resource_mutex is taken
+	ESP_LOGI(TAG, "Starting waiter task");
+	xTaskNotifyGive(waiter_task_handle);
+	
+	uint32_t finished_bits = 0;
+	while ((finished_bits & ALL_FINISHED_BITS) != ALL_FINISHED_BITS)
+	{
+		uint32_t received_bits = 0;
+		xTaskNotifyWait( 0, UINT32_MAX, &received_bits, portMAX_DELAY);
+		finished_bits |= received_bits;
+	}
+	
+	ESP_LOGI(TAG, "Mutex timeout test finished");
+	
+	holder_task_handle = NULL;
+	waiter_task_handle = NULL;
+	
+	vSemaphoreDelete(resource_mutex);
+	resource_mutex = NULL;
+	
+	mutex_timeout_controller_task_handle = NULL;
 	vTaskDelete(NULL);
 }
 
 
 void app_main(void)
 {
-	ESP_LOGI("SHARED_LOGGER", "Aplication started");
+	ESP_LOGI(TAG, "Aplication started");
 
-	
-	BaseType_t status = xTaskCreatePinnedToCore(logger_controller_task, "logger_controller_task",LOGGER_CONTROLLER_TASK_SIZE, NULL, LOGGER_CONTROLLER_PRIORITY, &logger_controller_task_handle, LOGGER_CONTROLLED_CORE);
+	BaseType_t status = xTaskCreatePinnedToCore(mutex_timeout_controller_task, "mutex_timeout_controller_task", CONTROLLER_TASK_STACK_SIZE, NULL, CONTROLLER_TASK_PRIORITY, &mutex_timeout_controller_task_handle, TEST_CORE);
 	if(status != pdPASS)
 	{
-		ESP_LOGI("SHARED_LOGGER", "Failed to create logger_controller_task_handle");
-		
-	
+		ESP_LOGE(TAG, "Failer create controller_task_handle");
 	}
+	
 
 
-
-	ESP_LOGI("SHARED_LOGGER", "Tasks and queue create susesfuly");	
+	ESP_LOGI(TAG, "Tasks and queue create susesfuly");	
 }
-
-
-
-
-
 
 
 
