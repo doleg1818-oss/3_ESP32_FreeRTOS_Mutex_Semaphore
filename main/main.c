@@ -19,223 +19,269 @@
 
 #include "freertos/semphr.h"
 
-#define HOLDER_TASK_STACK_SIZE			2048
-#define HOLDER_TASK_PRIORITY			5		 
-//#define MUTEX_HOLD_TIME_MS				2000U
-static const uint32_t MUTEX_HOLD_TIME_MS = 2000U;
+#define USE_MUTEX_PRIORITY_INHERIATNCE 		1
+	
+#define LOW_TASK_SIZE						2048 	
+#define LOW_TASK_PRIORITY					2
 
-#define WAITER_TASK_STACK_SIZE			2048
-#define WAITER_TASK_PRIORITY			5
-//#define MUTEX_WAIT_TIMEOUT_MS			500U
-static const uint32_t  MUTEX_WAIT_TIMEOUT_MS = 500U;
+#define MEDIUM_TASK_SIZE					2048 	
+#define MEDIUM_TASK_PRIORITY				4
 
-//#define MUTEX_RETRY_DELAY_MS 			100U	
-static const uint32_t MUTEX_RETRY_DELAY_MS = 100U;	
+#define HIGH_TASK_SIZE						2048
+#define HIGH_TASK_PRIORITY					6 	
 
-static const uint32_t MUTEX_MAX_APPEMPTS = 5U;
+#define CONTROLLER_TASK_SIZE				3072
+#define CONTROLLER_TASK_PRIORITY			8 
 
-#define CONTROLLER_TASK_STACK_SIZE		3073
-#define CONTROLLER_TASK_PRIORITY		8
+#define TEST_CORE							1
 
-#define TEST_CORE						1
+static const uint32_t LOW_WORK_TIME_MS = 1000U;
+static const uint32_t MEDIUM_WORK_TIME_MS = 2000U;
+static const uint32_t HIGH_WAIT_TIME_MS = 5000U;
+				
+// Actions bites
+#define LOW_RESOURCE_ACQUIRED_BIT		(1UL << 0)
+#define LOW_FINISHED_BIT				(1UL << 1)
+#define MEDIUM_FINISHED_BIT				(1UL << 2)
+#define HIGH_FINISHED_BIT				(1UL << 3)
+#define ALL_FINISHED_BITS (LOW_FINISHED_BIT | MEDIUM_FINISHED_BIT | HIGH_FINISHED_BIT)
 
-#define HOLDER_MUTEX_ACQUIRED_BIT		(1UL << 0)
-#define HOLDER_FINISHED_BIT				(1UL << 1)
-#define WAITER_FINISHED_BIT				(1UL << 2)
-
-#define ALL_FINISHED_BITS (HOLDER_FINISHED_BIT | WAITER_FINISHED_BIT)
-
-static const char *TAG = "MUTEX TIMEOUT";
-
-static SemaphoreHandle_t resource_mutex = NULL;
-
-static TaskHandle_t mutex_timeout_controller_task_handle = NULL;
-static TaskHandle_t holder_task_handle = NULL;
-static TaskHandle_t waiter_task_handle = NULL;
+static const char *TAG = "PRIORITY_INVERSION";
 
 
-static uint32_t ticks_to_ms(TickType_t ticks)
+static SemaphoreHandle_t resource_lock = NULL;
+
+static TaskHandle_t controller_task_handle = NULL;
+static TaskHandle_t high_task_handle = NULL;
+static TaskHandle_t medium_task_handle = NULL;
+static TaskHandle_t low_task_handle = NULL;
+
+// volatile need for compilator can't optimize this variable and always work with it
+static volatile  uint32_t work_sink = 0;
+
+static uint32_t tick_to_ms(TickType_t ticks)
 {
-	return (uint32_t) (((uint64_t)ticks * 1000LL)/configTICK_RATE_HZ);
+	return(uint32_t)((uint64_t)ticks * 1000ULL)/ configTICK_RATE_HZ;
 }
 
-static void mutex_holder_task(void *parameters)
+static void busy_work_ms(uint32_t duration_ms)
 {
-	static const char *TAG = "MUTEX_HOLDER";
+	TickType_t start_ticks = xTaskGetTickCount();
+	TickType_t duration_ticks = pdMS_TO_TICKS(duration_ms);
 	
-	ESP_LOGI(TAG, "Created and waiting notify for start");
-	
-	ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  	// waiting..
-	ESP_LOGI(TAG, "Started");
-	
-	BaseType_t status = xSemaphoreTake(resource_mutex, portMAX_DELAY);
-	if(status != pdTRUE)
+	while((xTaskGetTickCount() - start_ticks) < duration_ticks)
 	{
-		ESP_LOGE(TAG, "Failed to take mutex");
-		xTaskNotify(mutex_timeout_controller_task_handle, HOLDER_FINISHED_BIT, eSetBits);
-		vTaskDelete(NULL);		
+		work_sink++;
 	}
-	ESP_LOGI(TAG, "Mutex acquired, holding for %" PRIu32 "ms", MUTEX_HOLD_TIME_MS);
-	
-	// Seay mutex_timeout_controller_task that mutex acquired, after that mutex_timeout_controller_task run waiter
-	xTaskNotify(mutex_timeout_controller_task_handle, HOLDER_MUTEX_ACQUIRED_BIT, eSetBits);
-	
-	// In tral case, take mutex long time not neaded
-	vTaskDelay(pdMS_TO_TICKS(MUTEX_HOLD_TIME_MS));  // Hold the MUTEC 2000 mSec
-	ESP_LOGI(TAG, "Giving mutex");
-	status = xSemaphoreGive(resource_mutex);
-	if(status != pdTRUE )
-	{
-		ESP_LOGE(TAG, "Failed to Give mutex");
-	}
-	else {
-		ESP_LOGI(TAG, "Mutex released");
-	}
-	
-	xTaskNotify(mutex_timeout_controller_task_handle, HOLDER_FINISHED_BIT, eSetBits);
-	vTaskDelete(NULL);
 }
 
-static void mutex_waiter_task(void *parameters)
+static void low_proirity_task(void *parameters)
 {
-	static const char *TAG = "WAITER TASK";
+	static const char *TAG = "LOW_TASK";
 	
-	ESP_LOGI(TAG, "Created mutex_waiter_task");
+	ESP_LOGI(TAG, "Created, base priority=%u", (unsigned)LOW_TASK_PRIORITY);
 	
 	ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-	
 	ESP_LOGI(TAG, "Started");
 	
-	bool mutex_acquired = false;
-	for(uint32_t attempt = 1; attempt <= MUTEX_MAX_APPEMPTS; attempt++)
+	BaseType_t status = xSemaphoreTake(resource_lock, portMAX_DELAY);
+	if(status != pdTRUE)                    								                           // ПРи які умові може це статися?
 	{
-		ESP_LOGI(TAG, "Attempt %" PRIu32
-			": waiting maximum %" PRIu32 "ms",
-			attempt, MUTEX_WAIT_TIMEOUT_MS);
-			
-		TickType_t start_ticks = xTaskGetTickCount();
-		
-		BaseType_t status = xSemaphoreTake(resource_mutex, pdMS_TO_TICKS(MUTEX_WAIT_TIMEOUT_MS));
-		
-		TickType_t elapsed_ticks = xTaskGetTickCount() - start_ticks;
-		uint32_t elspsed_ms = ticks_to_ms(elapsed_ticks);
-		
-		if(status == pdTRUE)
-		{
-			mutex_acquired = true;
-			
-			ESP_LOGI(TAG, "Mutex acquired on attempt %" PRIu32
-			" after %" PRIu32 " ms",
-			attempt,
-			elspsed_ms);
-			
-			// Critical section
-			ESP_LOGI(TAG, "Working with protected resource");
-			vTaskDelay(pdMS_TO_TICKS(100));
-			
-			BaseType_t give_status = xSemaphoreGive(resource_mutex);
-			if(give_status == pdTRUE)
-			{
-				ESP_LOGI(TAG, "Mutex released");				
-			}
-			else 
-			{
-				ESP_LOGE(TAG, "Failed to release mutex");
-			}
-			break;
-		}
-		ESP_LOGW(TAG, "Timeout on attempt %" PRIu32 
-			" after %" PRIu32 " ms",
-			attempt, elspsed_ms);
-			vTaskDelay(pdMS_TO_TICKS(MUTEX_RETRY_DELAY_MS));
+		ESP_LOGE(TAG, "Failed to rake resource_lock");
+		vTaskDelete(NULL);
 	}
+	ESP_LOGI(TAG, "resource_lock acquired, current priority = %u", (unsigned)uxTaskPriorityGet(NULL));
+	//  Notify priority_inversion_controller_task that low_proirity_task takes resource_lock mutex
+	xTaskNotify(controller_task_handle, LOW_RESOURCE_ACQUIRED_BIT, eSetBits);
 	
-	if(!mutex_acquired)
+	// After notify run medium_priority_task and high_priority_task
+	// If resource_lock are MUTEX the low_proirity_task priority change form LOW to HIGH                   		    // HOW ???
+	ESP_LOGI(TAG, "Starting protected work for %" PRIu32 " ms", LOW_WORK_TIME_MS);
+	
+	busy_work_ms(LOW_WORK_TIME_MS);
+	
+	ESP_LOGI(TAG,"Protected work finished, current priority =%u",  (unsigned)uxTaskPriorityGet(NULL));
+	ESP_LOGI(TAG, "giving resource");
+	
+	status = xSemaphoreGive(resource_lock);
+	if(status != pdTRUE)
 	{
-		ESP_LOGE(TAG, "Mutex was not acquired aftwe %" PRIu32
-			" attempts",
-			MUTEX_MAX_APPEMPTS);
+		ESP_LOGE(TAG, "Failet to give resource_lock mutex");
 	}
-	xTaskNotify(mutex_timeout_controller_task_handle, WAITER_FINISHED_BIT, eSetBits);
+	// After give resource_lock prioritet of low_proirity_task has return to previous prioritet.
+	ESP_LOGI(TAG, "Resourse reliased, current priority =%u", (unsigned) uxTaskPriorityGet(NULL));
+	xTaskNotify(controller_task_handle, LOW_FINISHED_BIT, eSetBits);
 	vTaskDelete(NULL);
+}
+static void medium_priority_task(void *parameters)
+{
+	static const char *TAG = "MEDIUM TASK";
+	ESP_LOGI(TAG, "task started");
 	
+	ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+	ESP_LOGI(TAG, "Started CPU work for %" PRIu32 "ms", MEDIUM_WORK_TIME_MS);
+	
+	// medium_priority_task doen't use resource_lock it only use CPU
+	
+	busy_work_ms(MEDIUM_WORK_TIME_MS);
+	ESP_LOGI(TAG, "CPU work finished");
+	
+	xTaskNotify(controller_task_handle, MEDIUM_FINISHED_BIT, eSetBits);
+	
+	vTaskDelete(NULL);
+}
+static void high_priority_task(void *parameters)
+{
+	static const char *TAG = "HIGH PRIORITY TASK";
+	ESP_LOGI(TAG, "high_priority_task created, priority=%u", (unsigned)HIGH_TASK_PRIORITY);
+	
+	ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // White notify from priority_inversion_controller_task
+	
+	ESP_LOGI(TAG, "Strated to trying to take resource");
+	
+	TickType_t start_ticks = xTaskGetTickCount();
+	
+	BaseType_t status = xSemaphoreTake(resource_lock, pdMS_TO_TICKS(HIGH_WAIT_TIME_MS));
+	TickType_t elapsed_ticks = xTaskGetTickCount() - start_ticks;
+	uint32_t elapse_ms = tick_to_ms(elapsed_ticks);
+	
+	if(status == pdTRUE)
+	{
+		ESP_LOGI(TAG, "resource_lock was acquired after %" PRIu32 "ms", elapse_ms);
+		ESP_LOGI(TAG, "Executing high priority operation");
+		
+		status = xSemaphoreGive(resource_lock);
+		if(status != pdTRUE)
+		{
+			ESP_LOGE(TAG, "Failed to tive resource");
+		}
+		else 
+		{
+			ESP_LOGI(TAG, "Resource resource");
+		}
+	}
+	else 
+	{
+		ESP_LOGI(TAG, "Timeout after %" PRIu32 " ms", elapse_ms);
+	}
+	xTaskNotify(controller_task_handle, HIGH_FINISHED_BIT, eSetBits);	
+	vTaskDelete(NULL);
 }
 
-static void mutex_timeout_controller_task(void *parameters)
+static void priority_inversion_controller_task(void * parameters)
 {
-	static const char *TAG = "MUTEX CONTROLLER";
-	
-	resource_mutex = xSemaphoreCreateMutex();
-	if(resource_mutex == NULL)
+	static const char *TAG = "PRIORITY INVERSION TASK";
+	 
+#if USE_MUTEX_PRIORITY_INHERIATNCE
+	 // Mutex has priority inheritance !!!!
+	 resource_lock = xSemaphoreCreateMutex();
+	 ESP_LOGI(TAG, "Using mutex with priority inheritance");
+	 
+#else
+	// Binary semaphore dosn't have priority inheritance !!!!!
+	resource_lock = xSemaphoreCreateBinary();
+	if(resource_lock != NULL)
 	{
-		ESP_LOGI(TAG, "Failed to create resource_mutex");
-		mutex_timeout_controller_task_handle = NULL;
+		// After creating binary semaphore is empty, make it available
+		xSemaphoreGive(resource_lock);
+	}
+	ESP_LOGI(TAG, "Using BINARY SEMAPHORE without prioriti inheritance");
+#endif
+	
+	if(resource_lock == NULL)
+	{
+		ESP_LOGI(TAG, "Failed to create resource_lock semaphore");
+		controller_task_handle = NULL;
 		vTaskDelete(NULL);
 	}
-	ESP_LOGI(TAG, "Mutex created");
-	
-	
-	BaseType_t status = xTaskCreatePinnedToCore(mutex_holder_task, "mutex_holder_task", HOLDER_TASK_STACK_SIZE, NULL, HOLDER_TASK_PRIORITY, &holder_task_handle, TEST_CORE);
+
+	BaseType_t status = xTaskCreatePinnedToCore(low_proirity_task, "low_proirity_task", LOW_TASK_SIZE, NULL, LOW_TASK_PRIORITY, &low_task_handle, TEST_CORE);
 	if(status != pdPASS)
 	{
-		ESP_LOGE(TAG, "Failed create controller_task_handle");
+		ESP_LOGE(TAG, "Failer create low_proirity_task");
 		
-		vSemaphoreDelete(resource_mutex);
-		resource_mutex = NULL;
+		vSemaphoreDelete(resource_lock);
+		resource_lock = NULL;
 		
-		mutex_timeout_controller_task_handle = NULL;
+		controller_task_handle = NULL;
 		vTaskDelete(NULL);
 	}
-		
-	status = xTaskCreatePinnedToCore(mutex_waiter_task, "mutex_waiter_task", WAITER_TASK_STACK_SIZE, NULL, WAITER_TASK_PRIORITY, &waiter_task_handle, TEST_CORE);
+	
+	status = xTaskCreatePinnedToCore(medium_priority_task, "medium_priority_task", MEDIUM_TASK_SIZE, NULL, MEDIUM_TASK_PRIORITY, &medium_task_handle, TEST_CORE);
 	if(status != pdPASS)
 	{
-		ESP_LOGE(TAG, "Failed create mutex_waiter_task");
+		ESP_LOGE(TAG, "Failer create medium_priority_task");
 		
-		vTaskDelete(holder_task_handle);
-		holder_task_handle = NULL;
+		vSemaphoreDelete(resource_lock);
+		resource_lock = NULL;
 		
-		vSemaphoreDelete(resource_mutex);
-		resource_mutex = NULL;
+		vTaskDelete(low_task_handle);
+		low_task_handle = NULL;
 		
-		mutex_timeout_controller_task_handle = NULL;
+		
+		controller_task_handle = NULL;
 		vTaskDelete(NULL);
 	}
 	
-	// First run mutex_holder_task
-	ESP_LOGI(TAG, "Starting mutex_holder_task");
-	xTaskNotifyGive(holder_task_handle);
+	status = xTaskCreatePinnedToCore(high_priority_task, "high_priority_task", HIGH_TASK_SIZE, NULL, HIGH_TASK_PRIORITY, &high_task_handle, TEST_CORE);
+	if(status != pdPASS)
+	{
+		ESP_LOGE(TAG, "Failer create high_priority_task");
+		
+		vSemaphoreDelete(resource_lock);
+		resource_lock = NULL;
+		
+		vTaskDelete(low_task_handle);
+		low_task_handle = NULL;
+		
+		vTaskDelete(medium_task_handle);
+		medium_task_handle = NULL;
+		
+		controller_task_handle = NULL;
+		vTaskDelete(NULL);
+	}
 	
-	// Waiting confirmaition that mutex_holder_task takes resource_mutex
+	// First to all run low priority task: low_proirity_task
+	ESP_LOGI(TAG, "Starting LOW task");
+	xTaskNotifyGive(low_task_handle);
+	
+	// Waiting confirmation that low_proirity_task took resource_lock
 	uint32_t notification_bits = 0;
-	xTaskNotifyWait(0, HOLDER_MUTEX_ACQUIRED_BIT, &notification_bits, portMAX_DELAY);
-	if((notification_bits & HOLDER_MUTEX_ACQUIRED_BIT) == 0)
+	BaseType_t notify_status = xTaskNotifyWait(0, LOW_RESOURCE_ACQUIRED_BIT, &notification_bits, portMAX_DELAY);
+	if((notify_status != pdTRUE) || (notification_bits & LOW_RESOURCE_ACQUIRED_BIT) == 0)
 	{
-		ESP_LOGE(TAG, "Holder did not report mutex acquisition");
+		ESP_LOGE(TAG, "low_proirity_task didn't report resource acquisition");
 	}
 	
-	// New run mutex_waiter_task when resource_mutex is taken
-	ESP_LOGI(TAG, "Starting waiter task");
-	xTaskNotifyGive(waiter_task_handle);
+	// RUN medium_priority_task and high_priority_task
+	ESP_LOGI(TAG, "RUN medium_priority_task and high_priority_task");
+	xTaskNotifyGive(medium_task_handle);
+	xTaskNotifyGive(high_task_handle);
 	
+	// Wait finich all there tasks
 	uint32_t finished_bits = 0;
-	while ((finished_bits & ALL_FINISHED_BITS) != ALL_FINISHED_BITS)
+	while((finished_bits & ALL_FINISHED_BITS) != ALL_FINISHED_BITS)
 	{
 		uint32_t received_bits = 0;
-		xTaskNotifyWait( 0, UINT32_MAX, &received_bits, portMAX_DELAY);
-		finished_bits |= received_bits;
+		BaseType_t notyfy_status = xTaskNotifyWait(0, ALL_FINISHED_BITS, &received_bits, portMAX_DELAY);
+		if(notyfy_status == pdTRUE)
+		{
+			finished_bits = finished_bits | received_bits;
+			ESP_LOGI(TAG, "Finished bits: 0x%08" PRIX32, finished_bits);
+		}
 	}
 	
-	ESP_LOGI(TAG, "Mutex timeout test finished");
+	ESP_LOGI(TAG, "Priority inversion test finished");
+
+	low_task_handle = NULL;
+	medium_task_handle = NULL;
+	high_task_handle = NULL;
 	
-	holder_task_handle = NULL;
-	waiter_task_handle = NULL;
+	vSemaphoreDelete(resource_lock);
+	resource_lock = NULL;
 	
-	vSemaphoreDelete(resource_mutex);
-	resource_mutex = NULL;
-	
-	mutex_timeout_controller_task_handle = NULL;
-	vTaskDelete(NULL);
+	controller_task_handle = NULL;
+	vTaskDelete(NULL);	
 }
 
 
@@ -243,15 +289,13 @@ void app_main(void)
 {
 	ESP_LOGI(TAG, "Aplication started");
 
-	BaseType_t status = xTaskCreatePinnedToCore(mutex_timeout_controller_task, "mutex_timeout_controller_task", CONTROLLER_TASK_STACK_SIZE, NULL, CONTROLLER_TASK_PRIORITY, &mutex_timeout_controller_task_handle, TEST_CORE);
+	BaseType_t status = xTaskCreatePinnedToCore(priority_inversion_controller_task, "priority_inversion_controller_task", CONTROLLER_TASK_SIZE, NULL, CONTROLLER_TASK_PRIORITY, &controller_task_handle, TEST_CORE);
 	if(status != pdPASS)
 	{
-		ESP_LOGE(TAG, "Failer create controller_task_handle");
+		ESP_LOGE(TAG, "Failer create controller_task_priority");
 	}
 	
-
-
-	ESP_LOGI(TAG, "Tasks and queue create susesfuly");	
+	ESP_LOGI(TAG, "Tasks and queue create successfully");	
 }
 
 
