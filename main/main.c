@@ -24,8 +24,8 @@
 #define PRODUCER_TASK_SIZE					2048 	
 #define PRODUCER_TASK_PRIORITY				5
 
-#define CASTOMER_TASK_SIZE					2048 	
-#define CASTOMER_TASK_PRIORITY				5
+#define CONSUMER_TASK_SIZE					2048 	
+#define CONSUMER_TASK_PRIORITY				4
 
 #define CONTROLLER_TASK_SIZE				3072
 #define CONTROLLER_TASK_PRIORITY			8 
@@ -36,146 +36,175 @@
 				
 // Actions bites
 #define PRODUSER_FINISHED_BIT				(1UL << 0)
-#define CASTOMER_FINISHED_BIT				(1UL << 1)
-#define ALL_FINISHED_BITS (PRODUSER_FINISHED_BIT | CASTOMER_FINISHED_BIT)
+#define CONSUMER_FINISHED_BIT				(1UL << 1)
+#define ALL_FINISHED_BITS (PRODUSER_FINISHED_BIT | CONSUMER_FINISHED_BIT)
 
-static const char *TAG = "BYNARY ISR";
 
-#define BUTTON_TASK_SIZE			2048
-#define BUTTON_TASK_PRIORITY		5 
-#define BUTTON_TASK_CORE			1
+static const char *TAG = "COUNTING SEMAPHORE";
 
-static const uint32_t button_debpunce_time_ms = 200U;
+static SemaphoreHandle_t event_counting_semaphore = NULL;
 
-static SemaphoreHandle_t button_seamphore = NULL;
-static TaskHandle_t button_worker_task_handle = NULL;
+static TaskHandle_t produser_task_handle = NULL;
+static TaskHandle_t consumer_task_handle = NULL;
+static TaskHandle_t controller_task_handle = NULL;
 
-static void button_isr_handler(void *argument)
-{
-	(void)argument;
-	
-	BaseType_t higher_priority_task_woken = pdFALSE;
-	
-	xSemaphoreGiveFromISR(button_seamphore, &higher_priority_task_woken); // Не розумію що робить цей код і чому?
-	
-	if(higher_priority_task_woken == pdTRUE)   
-	{
-		portYIELD_FROM_ISR();
-	}
-}
 
-static esp_err_t button_gpio_init(void)
-{
-	gpio_config_t button_config = 
-	{
-		.pin_bit_mask = (1ULL << BUTTON_GPIO),
-		.mode = GPIO_MODE_INPUT,
-		.pull_up_en = GPIO_PULLUP_ENABLE,
-		.pull_down_en = GPIO_PULLDOWN_DISABLE,
-		.intr_type = GPIO_INTR_NEGEDGE
-	};
-	
-	esp_err_t status = gpio_config(&button_config);
-	if(status != ESP_OK)
-	{
-		ESP_LOGE(TAG, "Failed to config GPIO. Status %s", esp_err_to_name(status));
-		return status;
-	} 
-	// Setup comon GPIO ISR servise.        										
-	status = gpio_install_isr_service(0);
-	
-	if(status != ESP_OK)
-	{
-		ESP_LOGE(TAG, "Failed to config GPIO SERVISE. Status %s", esp_err_to_name(status));
-		return status;
-	}
-	
-	// Add handler for BUTTON_GPIO
-	status = gpio_isr_handler_add(BUTTON_GPIO, button_isr_handler, NULL);
-	if(status != ESP_OK)
-	{
-		ESP_LOGE(TAG, "Failed to config GPIO handler. Status %s", esp_err_to_name(status));
-		gpio_uninstall_isr_service();
-		return status;
-	}
-	ESP_LOGI(TAG, "Button configuration on GPIO%d", BUTTON_GPIO);
-	return ESP_OK;
-}
+static const uint32_t TOTAL_EVENT_COUNT = 8U;
+static const uint32_t SEMAPHORE_MAX_COUNT = 10U;
+static const uint32_t SEAMPHORE_INITIAL_COUNT = 0;
+static const uint32_t PRODUSER_PERIOD_MS = 100U;
+static const uint32_t CASTOMER_PROCESSING_TIME_MS =350U;
 
-static void button_worker_task(void * parameters)
+
+static void produser_task(void * parameters)
 {
 	(void)parameters;
-	static const char *TAG = "BUTTON WORKER TASK";
-	 
-	uint32_t button_press_count = 0;
+	static const char *TAG = "PRODUSER TASK";
 	
-	const TickType_t debounce_ticks = pdMS_TO_TICKS(button_debpunce_time_ms);
+	ESP_LOGI(TAG, "Created and waiting start");
 	
-	TickType_t last_eccepted_tick = xTaskGetTickCount() - debounce_ticks;
+	ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 	
-	ESP_LOGI(TAG, "Created and waiting for button interrupt");
+	ESP_LOGI(TAG, "Start");
 	
-	for(;;)
+	for(uint32_t event = 1; event <= TOTAL_EVENT_COUNT; event++)
 	{
-		BaseType_t status = xSemaphoreTake(button_seamphore, portMAX_DELAY);	// Любий дребізг
+		// Imitation of event
+		vTaskDelay(pdMS_TO_TICKS(PRODUSER_PERIOD_MS));
+		ESP_LOGI(TAG, "Event%" PRIu32 " occurred", event);
+		
+		BaseType_t status = xSemaphoreGive(event_counting_semaphore);
 		if(status == pdTRUE)
 		{
-			TickType_t current_tick = xTaskGetTickCount();
-			TickType_t elapsed_ticks = current_tick - last_eccepted_tick;
-			
-			// Software button debounce
-			if((elapsed_ticks >= debounce_ticks) && (gpio_get_level(BUTTON_GPIO) == 0))
-			{
-				  last_eccepted_tick = current_tick;
-				  button_press_count++;
-				  ESP_LOGI(TAG, "Button press accepted, counr=%" PRIu32, button_press_count );
-				 
-				  // PROCESS BUTTON JH SOME ACTION	  
-			}
-			else 
-			{
-				ESP_LOGI(TAG, "Button bounce ignored");
-			}
+			UBaseType_t pending_events = uxSemaphoreGetCount(event_counting_semaphore);
+			ESP_LOGI(TAG, "Event stored, pending count=%u", (unsigned)pending_events);
+		}
+		else 
+		{
+			// Counter semaphore reached max value 
+			ESP_LOGE(TAG, "Semaphore is full, event %" PRIu32 " was not stoped" , event);
 		}
 	}
+	ESP_LOGI(TAG, "Finished");
+	
+	xTaskNotify(controller_task_handle, PRODUSER_FINISHED_BIT, eSetBits);
+	vTaskDelete(NULL);
+}
+	
+static void consumer_task(void * parameters)
+{
+	(void)parameters;
+	static const char *TAG = "CONSUMER TASK";
+
+	ESP_LOGI(TAG, "Created and waiting start");
+	
+	for(uint32_t event = 1; event <= TOTAL_EVENT_COUNT; event++)
+	{
+		ESP_LOGI(TAG, "Waiting for event %" PRIu32, event);
+		
+		BaseType_t status = xSemaphoreTake(event_counting_semaphore, portMAX_DELAY);
+		if(status != pdTRUE)
+		{
+			ESP_LOGE(TAG, "Failed to take counting semaphore");
+			break;
+		}
+		
+		// Successfully take mean: count = count - 1
+		UBaseType_t pending_events = uxSemaphoreGetCount(event_counting_semaphore);
+		ESP_LOGI(TAG, "Exent %" PRIu32 " received, remaining count=%u", event, (unsigned)pending_events);
+		ESP_LOGI(TAG, "Processing event %" PRIu32 "for %" PRIu32 " ms", event, CASTOMER_PROCESSING_TIME_MS);
+		
+		vTaskDelay(pdMS_TO_TICKS(CASTOMER_PROCESSING_TIME_MS));
+		
+		ESP_LOGI(TAG, "Event %" PRIu32 " processed", event);
+	}
+	
+	ESP_LOGI(TAG, "Castomer finiched");
+	xTaskNotify(controller_task_handle, CONSUMER_FINISHED_BIT, eSetBits);
+	vTaskDelete(NULL);
+}
+	
+static void controller_task(void * parameters)
+{
+	(void)parameters;
+	static const char *TAG = "CONTROLLER TASK";
+	
+	event_counting_semaphore = xSemaphoreCreateCounting(SEMAPHORE_MAX_COUNT, SEAMPHORE_INITIAL_COUNT);
+	if(event_counting_semaphore == NULL)
+	{
+		ESP_LOGE(TAG, "Failed create event_counting_semaphore");
+		
+		controller_task_handle = NULL;
+		vTaskDelete(NULL);
+		return;
+	}
+	
+	BaseType_t status = xTaskCreatePinnedToCore(produser_task, "produser_task", PRODUCER_TASK_SIZE, NULL, PRODUCER_TASK_PRIORITY, &produser_task_handle, TEST_CORE);
+	if(status != pdPASS)
+	{
+		ESP_LOGE(TAG, "Failed create produser_task");
+		
+		vSemaphoreDelete(event_counting_semaphore);
+		event_counting_semaphore = NULL;
+		
+		controller_task_handle = NULL;
+		vTaskDelete(NULL);
+	}
+	
+	status = xTaskCreatePinnedToCore(consumer_task, "consumer_task", CONSUMER_TASK_SIZE, NULL, CONSUMER_TASK_PRIORITY, &consumer_task_handle, TEST_CORE);
+	if(status != pdPASS)
+	{
+		ESP_LOGE(TAG, "Failed create consumer_task");
+		
+		vSemaphoreDelete(event_counting_semaphore);
+		event_counting_semaphore = NULL;
+		
+		vTaskDelete(produser_task_handle);
+		produser_task_handle = NULL;
+		
+		controller_task_handle = NULL;
+		vTaskDelete(NULL);
+	}
+	
+	ESP_LOGI(TAG, "Starting producer");
+	
+	xTaskNotifyGive(produser_task_handle);
+	
+	uint32_t finished_bits = 0;
+	
+	while((finished_bits & ALL_FINISHED_BITS) != ALL_FINISHED_BITS)
+	{
+		uint32_t received_bits =0;
+		BaseType_t notify_status = xTaskNotifyWait(0, ALL_FINISHED_BITS, &received_bits, portMAX_DELAY);
+		if(notify_status == pdTRUE)
+		{
+			finished_bits |= received_bits;
+			ESP_LOGI(TAG, "Finished bits 0x%08" PRIX32, finished_bits);
+		}
+
+	} 
+	ESP_LOGI(TAG, "Counting semaphore test finished");
+		
+	produser_task_handle = NULL;
+	consumer_task_handle = NULL;
+		
+	vSemaphoreDelete(event_counting_semaphore);
+	event_counting_semaphore = NULL;
+		
+	vTaskDelete(NULL);
 }
 
 void app_main(void)
 {
 	ESP_LOGI(TAG, "Aplication started");
 	
-	button_seamphore = xSemaphoreCreateBinary();
-	if(button_seamphore == NULL)
-	{
-		ESP_LOGE(TAG, "Failed create button_seamphore");
-		return;
-	}
-	
-	BaseType_t status = xTaskCreatePinnedToCore(button_worker_task, "button_worker_task", PRODUCER_TASK_SIZE, NULL, PRODUCER_TASK_PRIORITY, &button_worker_task_handle, TEST_CORE);
+	BaseType_t status = xTaskCreatePinnedToCore(controller_task, "controller_task", CONTROLLER_TASK_SIZE, NULL, CONTROLLER_TASK_PRIORITY, &controller_task_handle, TEST_CORE);
 	if(status != pdPASS)
 	{
-		ESP_LOGE(TAG, "Failer create button_worker_task");
-		
-		vSemaphoreDelete(button_seamphore);
-		button_seamphore = NULL;
-		return;
+		ESP_LOGE(TAG, "Failed create controller_task");
 	}
 	
-	esp_err_t gpio_status = button_gpio_init();
-	if(gpio_status != ESP_OK)
-	{
-		ESP_LOGE(TAG, "Failed to init  button_gpio_init");
-		
-		vSemaphoreDelete(button_seamphore);
-		button_seamphore = NULL;
-		
-		vTaskDelete(button_worker_task_handle);
-		button_worker_task_handle = NULL;
-		
-		return;
-	}
-	
-	ESP_LOGI(TAG, "Tasks  button_worker_task created");	
+	ESP_LOGI(TAG, "Tasks controller_task created");	
 }
 
 
